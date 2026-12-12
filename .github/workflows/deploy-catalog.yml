@@ -1,0 +1,78 @@
+name: Serve signed OmniStream catalog
+
+on:
+  push:
+    branches: [main]
+    paths: [catalog.json, epg.json]
+  workflow_dispatch:
+
+concurrency:
+  group: omnistream-catalog-pages
+  cancel-in-progress: false
+
+permissions: {}
+
+jobs:
+  verify:
+    if: github.ref_name == 'main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - name: Verify and isolate the public artifact
+        run: |
+          python3 - <<'PY'
+          import base64, hashlib, json, shutil, subprocess, tempfile
+          from pathlib import Path
+
+          catalog = Path('catalog.json')
+          if not 0 < catalog.stat().st_size <= 32_000_000:
+              raise SystemExit('Invalid catalog byte length')
+          envelope = json.loads(catalog.read_bytes())
+          payload = base64.b64decode(envelope['payload'], validate=True)
+          proof = base64.b64decode(envelope['signature'], validate=True)
+          if hashlib.sha256(payload).hexdigest() != envelope['sha256']:
+              raise SystemExit('Catalog checksum mismatch')
+          with tempfile.TemporaryDirectory() as directory:
+              data = Path(directory) / 'catalog.data'
+              signature = Path(directory) / 'catalog.sig'
+              data.write_bytes(payload)
+              signature.write_bytes(proof)
+              subprocess.run(['openssl', 'dgst', '-sha256', '-verify', 'catalog-public.pem',
+                              '-signature', str(signature), str(data)], check=True)
+          decoded = json.loads(payload)
+          if decoded['schemaVersion'] != 2 or decoded['catalogVersion'] <= 0:
+              raise SystemExit('Unsupported catalog version')
+          output = Path('site')
+          output.mkdir()
+          shutil.copyfile(catalog, output / catalog.name)
+          if 'epgFile' in decoded:
+              epg = Path('epg.json')
+              if decoded['epgFile'] != epg.name or epg.stat().st_size > 25_000_000:
+                  raise SystemExit('Invalid EPG metadata')
+              if hashlib.sha256(epg.read_bytes()).hexdigest() != decoded['epgSha256']:
+                  raise SystemExit('EPG checksum mismatch')
+              shutil.copyfile(epg, output / epg.name)
+          PY
+      - uses: actions/upload-pages-artifact@7b1f4a764d45c48632c6b24a0339c27f5614fb0b # v4.0.0
+        with:
+          path: site
+
+  deploy:
+    needs: verify
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    permissions:
+      pages: write
+      id-token: write
+    steps:
+      - name: Deploy the verified catalog
+        id: deployment
+        uses: actions/deploy-pages@d6db90164ac5ed86f2b6aed7e0febac5b3c0c03e # v4.0.5
